@@ -1,0 +1,23 @@
+# ~/.config/systemd/user/brochure-export.service
+#
+# Its own process so a zip never waits behind a forty-minute extraction.
+[Unit]
+Description=Brochure Extractor — export worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tLab/brochure/app
+Environment=NODE_ENV=production
+Environment=PATH=/usr/bin:/bin:/usr/local/bin
+ExecStart=/usr/bin/pnpm worker:export
+Restart=always
+RestartSec=5
+Nice=10
+MemoryMax=2G
+StandardOutput=append:%h/tLab/brochure/logs/export.log
+StandardError=append:%h/tLab/brochure/logs/export.log
+
+[Install]
+WantedBy=default.target

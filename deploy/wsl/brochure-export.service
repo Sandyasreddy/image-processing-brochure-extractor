@@ -1,0 +1,31 @@
+# /etc/systemd/system/brochure-export.service  (tl-wsl)
+#
+# Its own process so a zip never waits behind a forty-minute extraction. Also
+# runs INGEST (zip walking) and AMENITIES (reading pages for a feature list).
+[Unit]
+Description=Brochure Extractor — export worker
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+# Wait for Postgres itself, not just Docker. Requires=docker.service only waits
+# for the daemon; the database container inside it is still starting for a
+# while after a reboot. Measured after a Windows Update restart: the workers
+# came up first and crash-looped 298 times on "the database system is starting
+# up" until Postgres was ready. This waits up to two minutes instead.
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do docker exec spatial_db pg_isready -U brochure -q && exit 0; sleep 2; done; echo "postgres not ready after 120s" >&2; exit 1'
+TimeoutStartSec=180
+Type=simple
+WorkingDirectory=/opt/brochure/app
+Environment=NODE_ENV=production
+Environment=PATH=/usr/bin:/bin:/usr/local/bin
+ExecStart=/usr/bin/pnpm worker:export
+Restart=always
+RestartSec=5
+Nice=10
+MemoryMax=4G
+StandardOutput=append:/opt/brochure/logs/export.log
+StandardError=append:/opt/brochure/logs/export.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+# ~/.config/systemd/user/brochure-ui.service
+#
+# A *user* unit, deliberately: the box has no passwordless sudo, and `loginctl
+# enable-linger` already keeps user units alive across logout and reboot. It
+# also mirrors the cdp-dev.service already running there.
+[Unit]
+Description=Brochure Extractor — web UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tLab/brochure/app
+Environment=NODE_ENV=production
+# Node is a system install at /usr/bin on this box — no fnm. That matters:
+# a per-shell fnm path gets cleaned up and the unit dies with 203/EXEC.
+Environment=PATH=/usr/bin:/bin:/usr/local/bin
+# Everything else (DATABASE_URL, STORAGE_ROOT, secrets) comes from the app's
+# own .env, which is written on the box and never rsynced.
+ExecStart=/usr/bin/pnpm start --port 3200 --hostname 0.0.0.0
+Restart=always
+RestartSec=5
+Nice=5
+MemoryMax=4G
+StandardOutput=append:%h/tLab/brochure/logs/ui.log
+StandardError=append:%h/tLab/brochure/logs/ui.log
+
+[Install]
+WantedBy=default.target

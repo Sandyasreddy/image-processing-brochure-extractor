@@ -1,0 +1,11 @@
+{
+  "projects": [
+    {
+      "id": "b19f2b8351bf4fdd",
+      "name": "Default",
+      "dataRoot": "/Users/user/Documents/tlDevLab/broucher-extractor/data",
+      "createdAt": "2026-09-24T12:00:41.259Z"
+    }
+  ],
+  "activeId": "b19f2b8351bf4fdd"
+}

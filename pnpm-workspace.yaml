@@ -1,0 +1,12 @@
+allowBuilds:
+  # Fetches the native ORT binary at install time — the package is unusable without it.
+  onnxruntime-node: true
+  # tsx ships esbuild; its postinstall places the native binary.
+  esbuild: true
+  # Prisma downloads its query and schema engines in these scripts.
+  '@prisma/engines': true
+  prisma: true
+  # sharp 0.35 resolves prebuilt binaries via optional deps (@img/sharp-*),
+  # so its install script is not needed.
+  sharp: false
+  unrs-resolver: false

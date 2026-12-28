@@ -1,0 +1,45 @@
+# /etc/systemd/system/vllm.service  (tl-wsl)
+#
+# Qwen2.5-VL serving the OpenAI chat-completions API that services/vision/ talks
+# to. On this host the GPU reaches WSL through /dev/dxg, so the driver lives on
+# Windows and only the CUDA *runtime* is in here — never install an NVIDIA
+# driver inside WSL, it breaks the passthrough.
+[Unit]
+Description=vLLM OpenAI server (Qwen/Qwen2.5-VL-7B-Instruct-AWQ)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The WSL GPU libraries are not on the default path.
+Environment=LD_LIBRARY_PATH=/usr/lib/wsl/lib
+# vLLM JIT-compiles kernels on first start and shells out to ninja, which lives
+# in the venv.
+Environment=PATH=/opt/vllm/venv/bin:/usr/local/bin:/usr/bin:/bin
+# A system unit gets no HOME unless User= is set, and FlashInfer builds its JIT
+# kernels under ~/.cache. With HOME unset the build directory does not resolve,
+# and Python reports that as "No such file or directory: 'ninja'" — naming the
+# program instead of the missing working directory. It is not a PATH problem.
+Environment=HOME=/root
+Environment=HF_HOME=/opt/vllm/hf
+# --max-logprobs is load-bearing, not tuning: category confidence is read from
+# the logprob of the category token. Without it every figure silently falls back
+# to the model's self-reported number, which is a constant 0.95 and useless.
+ExecStart=/opt/vllm/venv/bin/vllm serve Qwen/Qwen2.5-VL-7B-Instruct-AWQ \
+  --served-model-name qwen2.5vl:7b \
+  --host 127.0.0.1 --port 8000 \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.55 \
+  --max-num-seqs 16 \
+  --limit-mm-per-prompt '{"image":1}' \
+  --mm-processor-kwargs '{"max_pixels":1003520}' \
+  --max-logprobs 20
+Restart=always
+RestartSec=10
+# Loading the weights takes about a minute; systemd must not call that a failure.
+TimeoutStartSec=600
+StandardOutput=append:/opt/brochure/logs/vllm.log
+StandardError=append:/opt/brochure/logs/vllm.log
+
+[Install]
+WantedBy=multi-user.target

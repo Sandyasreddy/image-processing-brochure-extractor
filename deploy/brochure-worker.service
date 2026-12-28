@@ -1,0 +1,28 @@
+# ~/.config/systemd/user/brochure-worker.service
+#
+# The extraction worker. Claims EXTRACT jobs from Postgres; nothing routes to it
+# except rows, so it can be restarted at any time — an interrupted job is failed
+# by failStale() at the next boot and can be retried.
+[Unit]
+Description=Brochure Extractor — extraction worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tLab/brochure/app
+Environment=NODE_ENV=production
+Environment=PATH=/usr/bin:/bin:/usr/local/bin
+ExecStart=/usr/bin/pnpm worker
+Restart=always
+RestartSec=5
+# Below the UI in priority: a batch must never make the interface unresponsive.
+Nice=10
+# Rendering a page at native resolution is the memory peak; 8G is generous for
+# one page at a time and still leaves the box usable.
+MemoryMax=8G
+StandardOutput=append:%h/tLab/brochure/logs/worker.log
+StandardError=append:%h/tLab/brochure/logs/worker.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,482 @@
+// Brochure Extractor — Postgres is the source of truth.
+//
+// Conventions (mirroring cdp_studio): PascalCase models, camelCase fields,
+// @@map/@map to snake_case tables and columns. Domain ids are uuid columns;
+// the Better Auth tables keep the plain string ids it expects. createdAt and
+// updatedAt carry database defaults so raw-SQL inserts work.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Auth ────────────────────────────────────────────────────────────────────
+// Shaped the way Better Auth expects. Accounts are created by an admin; public
+// sign-up is disabled.
+
+enum UserRole {
+  admin
+  user
+
+  @@map("user_role")
+}
+
+model User {
+  id                 String   @id
+  name               String
+  email              String   @unique
+  emailVerified      Boolean  @default(false) @map("email_verified")
+  image              String?
+  role               UserRole @default(user)
+  mustChangePassword Boolean  @default(false) @map("must_change_password")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @default(now()) @updatedAt @map("updated_at")
+
+  sessions         Session[]
+  accounts         Account[]
+  projects         Project[]
+  brochuresAdded   ProjectBrochure[]
+  jobsCreated      Job[]
+  figuresReviewed  Figure[]
+  exportsRequested Export[]
+  amenitiesReviewed Amenity[]
+  auditLogs        AuditLog[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id
+  userId    String   @map("user_id")
+  token     String   @unique
+  expiresAt DateTime @map("expires_at")
+  ipAddress String?  @map("ip_address")
+  userAgent String?  @map("user_agent")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  userId                String    @map("user_id")
+  accountId             String    @map("account_id")
+  providerId            String    @map("provider_id")
+  accessToken           String?   @map("access_token")
+  refreshToken          String?   @map("refresh_token")
+  accessTokenExpiresAt  DateTime? @map("access_token_expires_at")
+  refreshTokenExpiresAt DateTime? @map("refresh_token_expires_at")
+  scope                 String?
+  idToken               String?   @map("id_token")
+  password              String?
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime @map("expires_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+// ─── Domain ──────────────────────────────────────────────────────────────────
+
+model Project {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String
+  slug        String    @unique
+  createdById String?   @map("created_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+  isDeleted   Boolean   @default(false) @map("is_deleted")
+  deletedAt   DateTime? @map("deleted_at")
+
+  createdBy User?             @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  brochures ProjectBrochure[]
+  exports   Export[]
+  jobs      Job[]
+
+  @@index([isDeleted, createdAt])
+  @@map("project")
+}
+
+/// One row per distinct PDF, keyed by the hash of its bytes.
+///
+/// This table is GLOBAL, not per-project: the same file added anywhere reuses
+/// this row and its figures, which is what "don't process duplicates" means.
+/// Review decisions therefore live with the brochure and are shared by every
+/// project that contains it.
+model Brochure {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sha256       String   @unique
+  originalName String   @map("original_name")
+  bytes        Int
+  pageCount    Int      @map("page_count")
+  /// Relative to STORAGE_ROOT. Never an absolute path.
+  storageKey   String   @map("storage_key")
+  /**
+   * When an extraction last completed. Null means it has never run — which is
+   * exactly what the Waiting section lists and what Process all picks up.
+   *
+   * A denormalised cache of "a DONE EXTRACT job exists", because that question
+   * as a correlated subquery cannot be paged efficiently. The `job` table stays
+   * the owner: if the two ever disagree, recompute this from it.
+   */
+  extractedAt  DateTime? @map("extracted_at")
+  /**
+   * Actual compute spent extracting this brochure, in milliseconds, summed
+   * across attempts. Measured around the work itself, so time spent waiting in
+   * the queue is deliberately excluded — this answers "how much machine did
+   * this cost", not "how long until I got it".
+   */
+  processingMs Int       @default(0) @map("processing_ms")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at")
+
+  projects ProjectBrochure[]
+  jobs     Job[]
+  figures  Figure[]
+  amenities Amenity[]
+
+  @@index([createdAt])
+  @@index([extractedAt])
+  @@map("brochure")
+}
+
+/// Where a brochure came from is recorded here rather than on Brochure:
+/// dedup is global, so one brochure can arrive from several archives and
+/// several paths, and only the link row can hold more than one answer.
+model ProjectBrochure {
+  projectId  String   @map("project_id") @db.Uuid
+  brochureId String   @map("brochure_id") @db.Uuid
+  addedById  String?  @map("added_by_id")
+  addedAt    DateTime @default(now()) @map("added_at")
+  /// Path inside the archive it arrived in, e.g. "pune/greenvalley/plan.pdf".
+  sourcePath String?  @map("source_path")
+  /// Name of that archive, e.g. "batch.zip".
+  sourceZip  String?  @map("source_zip")
+
+  project  Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  brochure Brochure @relation(fields: [brochureId], references: [id], onDelete: Cascade)
+  addedBy  User?    @relation(fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@id([projectId, brochureId])
+  @@index([brochureId])
+  /// The keyset page order for the brochure list.
+  @@index([projectId, addedAt])
+  @@map("project_brochure")
+}
+
+// ─── Queue ───────────────────────────────────────────────────────────────────
+
+enum JobKind {
+  EXTRACT
+  EXPORT
+  /// Walk an uploaded archive and register every PDF inside it.
+  INGEST
+  /// Read every page of one brochure and pull out the advertised amenities.
+  AMENITIES
+
+  @@map("job_kind")
+}
+
+/// Where a background-removal suggestion stands.
+enum BgStatus {
+  /// Not attempted, or the gate declined it (a full-bleed render has no
+  /// background to remove).
+  NONE
+  /// A suggestion exists and nobody has ruled on it.
+  SUGGESTED
+  ACCEPTED
+  REJECTED
+
+  @@map("bg_status")
+}
+
+/// One amenity advertised by a brochure.
+///
+/// Rows, not a JSON blob on the brochure, because each one is reviewed
+/// individually and the same amenity named on three pages must collapse to one
+/// row carrying all three page numbers.
+model Amenity {
+  id         String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  brochureId String @map("brochure_id") @db.Uuid
+
+  /// The display name, already normalised — this is the dedup key.
+  name  String
+  /// The exact wording from the page, kept so a normalisation that merged two
+  /// distinct things can be spotted.
+  raw   String[] @default([])
+  category String?
+  /// Every page the amenity was found on.
+  pages Int[]    @default([])
+
+  /// Printed on the page, or inferred by the model from a picture. The second
+  /// kind is a guess and is never presented as a fact.
+  printed Boolean @default(true)
+
+  status    AmenityStatus @default(PENDING)
+  reviewedById String?    @map("reviewed_by_id")
+  reviewedAt   DateTime?  @map("reviewed_at")
+  version      Int        @default(1)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  brochure   Brochure @relation(fields: [brochureId], references: [id], onDelete: Cascade)
+  reviewedBy User?    @relation(fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  /// The dedup key. A second sighting updates the row rather than adding one.
+  @@unique([brochureId, name])
+  @@index([brochureId, status])
+  @@map("amenity")
+}
+
+enum AmenityStatus {
+  PENDING
+  APPROVED
+  DISCARDED
+
+  @@map("amenity_status")
+}
+
+/// QUEUED → RUNNING → DONE | FAILED | CANCELLED
+/// RUNNING → CANCEL_REQUESTED → CANCELLED
+///
+/// Every transition is conditional on the state it leaves, so a job cancelled
+/// mid-flight can never be resurrected as DONE.
+enum JobStatus {
+  QUEUED
+  RUNNING
+  CANCEL_REQUESTED
+  DONE
+  FAILED
+  CANCELLED
+
+  @@map("job_status")
+}
+
+model Job {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind       JobKind
+  status     JobStatus @default(QUEUED)
+  brochureId String?   @map("brochure_id") @db.Uuid
+  projectId  String?   @map("project_id") @db.Uuid
+  attempt    Int       @default(0)
+  /// { done, total, label } — written on each heartbeat.
+  progress   Json      @default("{}")
+  /// The settings this run used, so an old job stays explainable after a change.
+  settings   Json      @default("{}")
+  /// The outcome once finished — an ingest records what it found and skipped.
+  result     Json?
+  error      String?
+  startedAt  DateTime? @map("started_at")
+  /// Doubles as the liveness signal: a RUNNING row with a stale heartbeat is dead.
+  heartbeatAt DateTime? @map("heartbeat_at")
+  finishedAt  DateTime? @map("finished_at")
+  createdById String?   @map("created_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  brochure  Brochure? @relation(fields: [brochureId], references: [id], onDelete: Cascade)
+  project   Project?  @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  createdBy User?     @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  // The queue scan.
+  @@index([status, kind, createdAt])
+  @@index([brochureId])
+  @@map("job")
+}
+
+// ─── Figures ─────────────────────────────────────────────────────────────────
+
+enum FigureStatus {
+  PENDING
+  APPROVED
+  NEEDS_REVIEW
+  DISCARDED
+  FAILED
+
+  @@map("figure_status")
+}
+
+enum FigureSource {
+  DETECTOR
+  FULL_PAGE
+
+  @@map("figure_source")
+}
+
+enum FigureOrigin {
+  PIPELINE
+  REVIEW
+
+  @@map("figure_origin")
+}
+
+enum Category {
+  master_plan
+  floor_plan
+  gallery
+  people
+  logo
+  other
+
+  @@map("category")
+}
+
+model Figure {
+  id         String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  brochureId String @map("brochure_id") @db.Uuid
+  page       Int
+  idx        Int
+
+  /// Normalised [x1,y1,x2,y2] against the page. Never pixels.
+  box                 Json
+  detectionConfidence Float        @default(0) @map("detection_confidence")
+  source              FigureSource @default(DETECTOR)
+  width               Int
+  height              Int
+
+  // What the model said.
+  category         Category?
+  confidence       Float?
+  confidenceSource String?   @map("confidence_source")
+  quality          String?
+  issue            String?
+  peoplePresent    Boolean   @default(false) @map("people_present")
+  alternatives     Json      @default("[]")
+  rawResponse      String?   @map("raw_response")
+  model            String?
+  latencyMs        Int?      @map("latency_ms")
+
+  status        FigureStatus @default(PENDING)
+  reviewReasons String[]     @default([]) @map("review_reasons")
+  origin        FigureOrigin @default(PIPELINE)
+
+  /// The file currently representing this figure — a re-crop moves this.
+  storageKey String  @map("storage_key")
+  /// The original cut, which is never overwritten. A re-crop derives from it.
+  originalStorageKey String  @map("original_storage_key")
+  /// The reduced-resolution copy the model actually saw.
+  vlmStorageKey      String? @map("vlm_storage_key")
+  /// A background-removed version, offered as a suggestion. Never replaces
+  /// storageKey on its own — a human accepts it, and accepting derives a new
+  /// file the same way a re-crop does, so the original is always recoverable.
+  bgStorageKey       String? @map("bg_storage_key")
+  /// Which method produced it, and what the gate measured. Kept so a bad
+  /// suggestion is explainable without re-running anything.
+  bgMeta             Json?   @map("bg_meta")
+  bgStatus           BgStatus @default(NONE) @map("bg_status")
+
+  parentFigureId String? @map("parent_figure_id") @db.Uuid
+  reviewedById   String? @map("reviewed_by_id")
+  reviewedAt     DateTime? @map("reviewed_at")
+  /// Optimistic concurrency: a stale write is refused rather than silently applied.
+  version        Int      @default(1)
+  error          String?
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at")
+
+  brochure   Brochure @relation(fields: [brochureId], references: [id], onDelete: Cascade)
+  reviewedBy User?    @relation(fields: [reviewedById], references: [id], onDelete: SetNull)
+  parent     Figure?  @relation("FigureChildren", fields: [parentFigureId], references: [id], onDelete: SetNull)
+  children   Figure[] @relation("FigureChildren")
+
+  @@unique([brochureId, page, idx])
+  @@index([brochureId, status])
+  @@index([status, category])
+  /// The project-wide review queue's page order.
+  @@index([status, createdAt])
+  @@map("figure")
+}
+
+// ─── Exports ─────────────────────────────────────────────────────────────────
+
+enum ExportStatus {
+  REQUESTED
+  RUNNING
+  DONE
+  FAILED
+  CANCELLED
+
+  @@map("export_status")
+}
+
+model Export {
+  id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId String       @map("project_id") @db.Uuid
+  status    ExportStatus @default(REQUESTED)
+  /// What to include — categories, brochure ids. Also the dedupe key for an
+  /// identical request that is already on its way.
+  filter    Json         @default("{}")
+  stage     String?
+  progress  Int          @default(0)
+  storageKey String?     @map("storage_key")
+  /// Bigint, not int: a full-project export of full-resolution PNGs passes the
+  /// 2.1 GB signed-int ceiling easily, and the overflow failed the row update
+  /// *after* the zip had been built.
+  sizeBytes  BigInt?     @map("size_bytes")
+  fileCount  Int?        @map("file_count")
+  error      String?
+
+  requestedById String?   @map("requested_by_id")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at")
+  startedAt     DateTime? @map("started_at")
+  heartbeatAt   DateTime? @map("heartbeat_at")
+  finishedAt    DateTime? @map("finished_at")
+
+  project     Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  requestedBy User?   @relation(fields: [requestedById], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([projectId, createdAt])
+  @@map("export")
+}
+
+// ─── Settings & audit ────────────────────────────────────────────────────────
+
+/// Single row (id = "singleton"). The job snapshots it, so changing it never
+/// rewrites the history of a run that already happened.
+model Setting {
+  id        String   @id @default("singleton")
+  value     Json     @default("{}")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@map("setting")
+}
+
+model AuditLog {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  actorId    String?  @map("actor_id")
+  action     String
+  targetType String   @map("target_type")
+  targetId   String?  @map("target_id")
+  meta       Json     @default("{}")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([targetType, targetId])
+  @@map("audit_log")
+}
